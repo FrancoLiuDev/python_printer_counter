@@ -17,6 +17,7 @@ import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Optional, Tuple, Union, Dict, Any, List
+import socket
 
 import pandas as pd
 import requests
@@ -138,6 +139,56 @@ def resolve_parser(model_str: str) -> Tuple[Optional[str], Optional[Any]]:
     return None, None
 
 # ---------------------------
+# 網路連線測試
+# ---------------------------
+def check_port_open(ip: str, port: int, timeout: int = 2) -> bool:
+    """
+    測試指定 IP 的端口是否可連線
+    :param ip: 目標 IP 位址
+    :param port: 端口號碼
+    :param timeout: 連線逾時秒數
+    :return: True 表示端口開放，False 表示無法連線
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        result = sock.connect_ex((ip, port))
+        sock.close()
+        return result == 0
+    except socket.error:
+        return False
+    except Exception:
+        return False
+
+def check_host_reachable(ip: str, timeout: int = 2, debug: bool = False) -> bool:
+    """
+    檢查主機是否可連線（測試 80 和 443 端口）
+    :param ip: 目標 IP 位址
+    :param timeout: 連線逾時秒數
+    :param debug: 是否顯示除錯訊息
+    :return: True 表示至少一個端口可連線，False 表示都無法連線
+    """
+    # 測試 HTTP (80) 和 HTTPS (443) 端口
+    port_80_open = check_port_open(ip, 80, timeout)
+    port_443_open = check_port_open(ip, 443, timeout)
+    
+    is_reachable = port_80_open or port_443_open
+    
+    if debug:
+        ports_status = []
+        if port_80_open:
+            ports_status.append("80:開放")
+        if port_443_open:
+            ports_status.append("443:開放")
+        
+        if is_reachable:
+            print(f"[DEBUG] 連線測試 {ip}: 成功 ({', '.join(ports_status)})")
+        else:
+            print(f"[DEBUG] 連線測試 {ip}: 失敗 (80和443端口都無法連線)")
+    
+    return is_reachable
+
+# ---------------------------
 # HTTP
 # ---------------------------
 def make_session(timeout: Tuple[int, int]=(3, 5)) -> requests.Session:
@@ -240,9 +291,32 @@ def detect_columns(df: pd.DataFrame) -> Tuple[str, str, Optional[str], Optional[
 
 def process_excel(excel_path: str,
                   output_csv: str = "hp_usage_output.csv",
+                  scan_code: Optional[str] = None,
                   debug: bool = False) -> pd.DataFrame:
     df = pd.read_excel(excel_path)
     ip_col, model_col, user_col, pass_col = detect_columns(df)
+
+    # 檢查是否有 scan_code 欄位
+    scan_code_col = None
+    scan_code_candidates = ["scan_code", "Scan_Code", "SCAN_CODE", "scancode", "ScanCode"]
+    for col in scan_code_candidates:
+        if col in df.columns:
+            scan_code_col = col
+            break
+    
+    # 如果指定了 scan_code 參數，進行過濾
+    if scan_code is not None:
+        if scan_code_col is None:
+            print(f"[警告] Excel 中找不到 scan_code 欄位，將處理所有印表機")
+        else:
+            original_count = len(df)
+            df = df[df[scan_code_col].astype(str).str.strip() == scan_code.strip()]
+            filtered_count = len(df)
+            print(f"[過濾] 依據 scan_code='{scan_code}' 過濾：{original_count} 台 -> {filtered_count} 台")
+            
+            if filtered_count == 0:
+                print(f"[錯誤] 沒有找到 scan_code='{scan_code}' 的印表機")
+                return pd.DataFrame()
 
     session = make_session()
     rows = []
@@ -279,6 +353,19 @@ def process_excel(excel_path: str,
             "pcl6_total_impressions": None,
             "status": "ok",
         }
+        
+        # 如果有 scan_code 欄位，加入結果中
+        if scan_code_col is not None:
+            result["scan_code"] = str(row[scan_code_col]) if pd.notna(row[scan_code_col]) else ""
+
+        # 先檢查端口是否可連線（測試 80 和 443）
+        if not check_host_reachable(ip, timeout=2, debug=debug):
+            result["status"] = "port_closed"
+            print(f"❌ 端口無法連線")
+            if debug:
+                print(f"[DEBUG] row {idx}: 80和443端口都無法連線")
+            rows.append(result)
+            continue
 
         if parser_fn is None:
             result["status"] = "unknown_model"
@@ -332,10 +419,11 @@ def main():
     ap = argparse.ArgumentParser(description="Fetch HP LEDM ProductUsageDyn stats")
     ap.add_argument("--excel", required=True, help="path to printers.xlsx")
     ap.add_argument("--out", default="hp_usage_output.csv", help="output CSV path")
+    ap.add_argument("--scan_code", default=None, help="filter by scan_code value in Excel")
     ap.add_argument("--debug", action="store_true", help="enable debug logging")
     args = ap.parse_args()
 
-    process_excel(args.excel, output_csv=args.out, debug=args.debug)
+    process_excel(args.excel, output_csv=args.out, scan_code=args.scan_code, debug=args.debug)
 
 if __name__ == "__main__":
     main()
